@@ -1,0 +1,179 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate project files
+        run: |
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Dim"
+          include ':app'
+          EOF_FILE
+          cat > build.gradle <<'EOF_FILE'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          android.useAndroidX=false
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_FILE'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.dim'
+              compileSdk 34
+              defaultConfig { applicationId 'com.example.dim'; minSdk 26; targetSdk 33; versionCode 2; versionName '1.1' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Dim" android:icon="@android:drawable/ic_menu_view">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".DimService" android:exported="false"/>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/dim
+          cat > app/src/main/java/com/example/dim/DimService.java <<'EOF_FILE'
+          package com.example.dim;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.Icon;
+          import android.os.IBinder;
+          import android.view.*;
+
+          public class DimService extends Service {
+              static final String ACTION_STOP = "com.example.dim.STOP";
+              static final String EXTRA_LEVEL = "level";
+              static final String KEY_LEVEL = "level";
+              static final String CHANNEL_ID = "dim";
+              private View overlay;
+              private WindowManager wm;
+              private SharedPreferences prefs;
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  prefs = getSharedPreferences("dim", MODE_PRIVATE);
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              }
+
+              @Override public int onStartCommand(Intent i, int f, int id) {
+                  if (i != null && ACTION_STOP.equals(i.getAction())) {
+                      prefs.edit().putBoolean("on", false).apply();
+                      stopForeground(true); stopSelf(); return START_NOT_STICKY;
+                  }
+                  if (i != null && i.hasExtra(EXTRA_LEVEL)) prefs.edit().putInt(KEY_LEVEL, i.getIntExtra(EXTRA_LEVEL, 50)).apply();
+                  prefs.edit().putBoolean("on", true).apply();
+                  startForeground(1, notification());
+                  show(prefs.getInt(KEY_LEVEL, 50));
+                  return START_STICKY;
+              }
+
+              private Notification notification() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel(CHANNEL_ID, "Dim", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent stop = PendingIntent.getService(this, 0, new Intent(this, DimService.class).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent open = PendingIntent.getActivity(this, 1, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("Dim ON")
+                      .setContentIntent(open)
+                      .addAction(new Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "Stop", stop).build())
+                      .build();
+              }
+
+              private void show(int level) {
+                  // 上下(ステータスバー/ナビバー/カットアウト)まで覆うため、実画面より大きく確保する
+                  Rect b = wm.getMaximumWindowMetrics().getBounds();
+                  int extra = (int) (getResources().getDisplayMetrics().density * 200);
+                  int w = Math.max(b.width(), b.height()) + extra * 2;
+                  int h = Math.max(b.width(), b.height()) + extra * 2;
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(w, h,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                          | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                          | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                      PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.CENTER;
+                  lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                  if (overlay == null) {
+                      overlay = new View(this);
+                      wm.addView(overlay, lp);
+                  } else wm.updateViewLayout(overlay, lp);
+                  overlay.setBackgroundColor(Color.argb(Math.min(230, level * 230 / 100), 0, 0, 0));
+              }
+
+              @Override public void onDestroy() {
+                  if (overlay != null) { wm.removeView(overlay); overlay = null; }
+                  super.onDestroy();
+              }
+              @Override public IBinder onBind(Intent i) { return null; }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/dim
+          cat > app/src/main/java/com/example/dim/MainActivity.java <<'EOF_FILE'
+          package com.example.dim;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle s) {
+                  super.onCreate(s);
+                  requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 0);
+                  SharedPreferences p = getSharedPreferences("dim", MODE_PRIVATE);
+                  int pad = (int) (getResources().getDisplayMetrics().density * 24);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL); l.setPadding(pad, pad * 2, pad, pad);
+                  TextView t = new TextView(this); t.setText("暗さ"); t.setTextSize(20);
+                  SeekBar sb = new SeekBar(this); sb.setMax(100); sb.setProgress(p.getInt(DimService.KEY_LEVEL, 50));
+                  Button on = new Button(this); on.setText("ON");
+                  Button off = new Button(this); off.setText("OFF");
+                  l.addView(t); l.addView(sb); l.addView(on); l.addView(off);
+                  setContentView(l);
+                  on.setOnClickListener(v -> {
+                      if (!Settings.canDrawOverlays(this)) {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                          return;
+                      }
+                      startForegroundService(new Intent(this, DimService.class).putExtra(DimService.EXTRA_LEVEL, sb.getProgress()));
+                  });
+                  off.setOnClickListener(v -> startService(new Intent(this, DimService.class).setAction(DimService.ACTION_STOP)));
+                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar b, int v, boolean u) {
+                          p.edit().putInt(DimService.KEY_LEVEL, v).apply();
+                          if (u && p.getBoolean("on", false)) startForegroundService(new Intent(MainActivity.this, DimService.class).putExtra(DimService.EXTRA_LEVEL, v));
+                      }
+                      public void onStartTrackingTouch(SeekBar b) {}
+                      public void onStopTrackingTouch(SeekBar b) {}
+                  });
+              }
+          }
+          EOF_FILE
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: dim-apk, path: app/build/outputs/apk/debug/app-debug.apk }
